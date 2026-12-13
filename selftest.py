@@ -21,7 +21,8 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE)
 from proxy_server import set_path, get_path  # noqa: E402
 
-RULES = json.load(open(os.path.join(BASE, "store_rules.json"), encoding="utf-8"))
+RULES_PATH = os.environ.get("PROXY_RULES", os.path.join(BASE, "store_rules.json"))
+RULES = json.load(open(RULES_PATH, encoding="utf-8"))
 
 
 def _resolve(p):
@@ -34,8 +35,8 @@ def _resolve(p):
 
 
 CHAIN = os.path.join(BASE, "pki", "chain.pem")
-GATEWAY = "192.168.137.1"
-PORT = 443
+GATEWAY = os.environ.get("PROXY_GATEWAY", "192.168.137.1")
+PORT = int(os.environ.get("PROXY_PORT", "443"))
 APK_SIZE = RULES["apk_size"]
 APK_PATH = _resolve(RULES["apk_path"])
 

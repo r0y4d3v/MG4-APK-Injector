@@ -33,6 +33,26 @@ python selftest.py          # 期望全部通过 / 0 失败 (需代理运行 + �
 
 完整步骤见 **[docs/02-Windows10全新安装操作指南.md](docs/02-Windows10全新安装操作指南.md)**。
 
+### macOS（使用 uv）
+
+macOS 不使用 `setup.ps1` 或 Windows ICS。代理内置了可选 DNS 服务：它会把
+`store_rules.json` 中的域名解析到热点网关，并将其他请求转发至上游 DNS。
+
+```bash
+./setup_macos.sh
+uv sync
+# 在“系统设置 → 通用 → 共享”启用互联网共享到 Wi-Fi，确认热点网关地址后：
+sudo env PATH="$PATH" PROXY_GATEWAY=<热点网关IP> PROXY_DNS_BIND=0.0.0.0 \
+  PROXY_DNS_PORT=53 uv run python proxy_server.py
+
+# 另开终端；代理运行且 APK 已按 store_rules.json 配置时执行：
+PROXY_GATEWAY=<热点网关IP> uv run python selftest.py
+```
+
+`443` 和 `53` 是特权端口，因此生产运行需要 `sudo`。不要在 macOS 的
+`/etc/hosts` 写入商店域名：这会让代理回源配置与本机解析混淆。完整说明见
+[`setup_macos.sh`](setup_macos.sh)。
+
 ---
 
 ## 文档

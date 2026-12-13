@@ -1,6 +1,7 @@
 # Python 运行产物
 __pycache__/
 *.py[cod]
+.venv/
 
 # sign_leaf.py 从 chains.zip 自动提取的中间证书 (每次重签自动再生)
 certs/chainpart*.pem

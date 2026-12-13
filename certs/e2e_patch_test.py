@@ -105,6 +105,7 @@ def make_test_rules(path, use_gzip):
         r["upstream_port"] = MOCK_PORT
         r["upstream_scheme"] = "http"
     json.dump(rules, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+    return rules["patch"][0]["set"]
 
 
 def start_test_proxy(rules_path):
@@ -173,14 +174,14 @@ def client_post(host, path, body=b"{}", timeout=15):
     return head.split(b"\r\n")[0].decode(), hdrs, rbody, time.time() - t0
 
 
-def run_case(use_gzip, rules_path, expect_fields):
+def run_case(use_gzip, rules_path):
     label = "gzip 上游" if use_gzip else "明文上游"
     print(f"\n{'=' * 66}")
     print(f"[端到端 patch] {label}")
     print("=" * 66)
 
     mock = start_mock_upstream(use_gzip)
-    make_test_rules(rules_path, use_gzip)
+    expect_fields = make_test_rules(rules_path, use_gzip)
     proxy = start_test_proxy(rules_path)
     ok = True
     try:
@@ -230,14 +231,8 @@ def main():
         return 2
 
     rules_path = P("store_rules.test.json")
-    expect = {
-        "data.appName": "德赛西威无线ADB按钮加大版",
-        "data.appPackage": "com.desay.xadb",
-        "data.appActualSize": "457",
-        "data.appDisplaySize": "0M",
-    }
-    a = run_case(False, rules_path, expect)
-    b = run_case(True, rules_path, expect)
+    a = run_case(False, rules_path)
+    b = run_case(True, rules_path)
     os.remove(rules_path)
 
     print("\n" + "=" * 66)

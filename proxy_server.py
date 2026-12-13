@@ -109,6 +109,39 @@ def dns_resolve(hostname, timeout=5.0):
         raise OSError(f"DNS resolve failed for {hostname}: {e}")
 
 
+def dns_question_end(packet):
+    """返回 DNS 首个问题的末尾偏移与小写域名；仅支持标准查询。"""
+    if len(packet) < 12:
+        raise ValueError("short DNS query")
+    labels = []
+    offset = 12
+    while True:
+        if offset >= len(packet):
+            raise ValueError("truncated DNS name")
+        size = packet[offset]
+        offset += 1
+        if size == 0:
+            break
+        if size > 63 or offset + size > len(packet):
+            raise ValueError("invalid DNS name")
+        labels.append(packet[offset:offset + size].decode("idna"))
+        offset += size
+    if offset + 4 > len(packet):
+        raise ValueError("truncated DNS question")
+    return offset + 4, ".".join(labels).lower()
+
+
+def forward_dns_query(packet, timeout=5.0):
+    """将非本地 DNS 查询透明转发至上游，保留原始报文。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(packet, (UPSTREAM_DNS, 53))
+        return sock.recvfrom(4096)[0]
+    finally:
+        sock.close()
+
+
 # --------------------------------------------------------------- 规则处理
 def get_path(obj, path):
     """点路径取值: data.appName -> obj['data']['appName']"""
@@ -142,6 +175,14 @@ class Rules:
         self.patch = self.raw.get("patch", [])
         self.base = os.path.dirname(os.path.abspath(path))   # 规则文件所在目录
         self.apk_path = self.resolve(self.raw.get("apk_path", ""))
+
+    @property
+    def hosts(self):
+        return {
+            rule["host"].lower()
+            for rule in self.serve + self.patch
+            if rule.get("host")
+        }
 
     def resolve(self, p):
         """
@@ -750,6 +791,37 @@ class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
 
 
+def local_dns_response(packet, gateway, managed_hosts):
+    """为规则中的域名构造 A 记录响应；其他查询交给上游。"""
+    question_end, host = dns_question_end(packet)
+    qtype, qclass = struct.unpack(">HH", packet[question_end - 4:question_end])
+    if host not in managed_hosts or qtype != 1 or qclass != 1:
+        return None
+    request_flags = struct.unpack(">H", packet[2:4])[0]
+    flags = 0x8000 | (request_flags & 0x0100) | 0x0080
+    query_id = struct.unpack(">H", packet[:2])[0]
+    header = struct.pack(">HHHHHH", query_id, flags, 1, 1, 0, 0)
+    answer = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4)
+    return header + packet[12:question_end] + answer + socket.inet_aton(gateway)
+
+
+def serve_dns(bind_host, port, gateway, managed_hosts):
+    """提供可选 DNS 服务，macOS 可用它替代 Windows ICS 的 hosts 转发。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((bind_host, port))
+    log(f"DNS 已启动: udp://{bind_host}:{port}，劫持 {len(managed_hosts)} 个域名")
+    while True:
+        packet, client = sock.recvfrom(4096)
+        try:
+            response = local_dns_response(packet, gateway, managed_hosts)
+            if response is None:
+                response = forward_dns_query(packet)
+            sock.sendto(response, client)
+        except (OSError, ValueError, UnicodeError) as error:
+            log(f"DNS 查询失败: {error}", "WARN")
+
+
 def main():
     rules = Rules(os.environ.get("PROXY_RULES", CONFIG_PATH))
     Handler.rules = rules
@@ -765,6 +837,14 @@ def main():
 
     gateway = os.environ.get("PROXY_GATEWAY", GATEWAY_IP)
     port = int(os.environ.get("PROXY_PORT", LISTEN_PORT))
+    dns_port = int(os.environ.get("PROXY_DNS_PORT", "0"))
+    if dns_port:
+        dns_bind = os.environ.get("PROXY_DNS_BIND", gateway)
+        threading.Thread(
+            target=serve_dns,
+            args=(dns_bind, dns_port, gateway, rules.hosts),
+            daemon=True,
+        ).start()
     srv = Server((gateway, port), Handler)
     log(f"代理已启动: https://{gateway}:{port}  (单 SSLContext, 多 SAN)")
     log(f"serve 规则 {len(rules.serve)} 条 / patch 规则 {len(rules.patch)} 条")
