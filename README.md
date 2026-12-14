@@ -39,19 +39,21 @@ macOS 不使用 `setup.ps1` 或 Windows ICS。代理内置了可选 DNS 服务�
 `store_rules.json` 中的域名解析到热点网关，并将其他请求转发至上游 DNS。
 
 ```bash
-./setup_macos.sh
 uv sync
 # 在“系统设置 → 通用 → 共享”启用互联网共享到 Wi-Fi，确认热点网关地址后：
-sudo env PATH="$PATH" PROXY_GATEWAY=<热点网关IP> PROXY_DNS_BIND=0.0.0.0 \
+./setup_macos_pf.sh
+sudo env PATH="$PATH" PROXY_GATEWAY=<热点网关IP> PROXY_DNS_BIND=<热点网关IP> \
   PROXY_DNS_PORT=53 uv run python proxy_server.py
 
 # 另开终端；代理运行且 APK 已按 store_rules.json 配置时执行：
 PROXY_GATEWAY=<热点网关IP> uv run python selftest.py
 ```
 
-`443` 和 `53` 是特权端口，因此生产运行需要 `sudo`。不要在 macOS 的
-`/etc/hosts` 写入商店域名：这会让代理回源配置与本机解析混淆。完整说明见
-[`setup_macos.sh`](setup_macos.sh)。
+`443`、`80` 和 `53` 是特权端口，因此生产运行需要 `sudo`。
+`setup_macos_pf.sh` 会自动读取 `store_rules.json` 中的劫持域名，解析 CDN
+网段并刷新 macOS `pfctl` 规则；车机重启、切换网络或下载流量绕过代理时，重新运行
+该脚本。不要在 macOS 的 `/etc/hosts` 写入商店域名：这会让代理回源配置与本机解析混淆。
+完整说明见 [docs/03-macOS操作与排障指南.md](docs/03-macOS操作与排障指南.md)。
 
 ---
 
@@ -61,6 +63,7 @@ PROXY_GATEWAY=<热点网关IP> uv run python selftest.py
 |---|---|
 | [docs/01-实现原理.md](docs/01-实现原理.md) | DNS 劫持 / TLS 冒充 / 内容替换 三层原理，证书链选择依据，所有踩过的坑 |
 | [docs/02-Windows10全新安装操作指南.md](docs/02-Windows10全新安装操作指南.md) | 全新 Windows 10 从零到装完，含排查对照表 |
+| [docs/03-macOS操作与排障指南.md](docs/03-macOS操作与排障指南.md) | macOS 热点、`pfctl` 自动劫持、日志排障与 APK 替换 |
 
 ---
 
@@ -162,6 +165,7 @@ python certs\sign_leaf.py     # 重签后自动写回 pki\, 重启代理即可
 | TLS 握手失败 | `python certs\verify_jsse.py` 看哪个根不可用 |
 
 更详细的排查见操作指南第 10 节。
+macOS 热点、内置 DNS 与 `pfctl` 排障见 `docs/03-macOS操作与排障指南.md`。
 
 **关于 `selftest.py`**：它是端到端自检，需「代理已在运行 + 笔记本能连上游 + `apk/2.apk` 已就位」
 三个条件同时满足才会 53/53 全通过。若笔记本离线或未放 APK，网络类用例会 `TimeoutError`、

@@ -37,6 +37,7 @@ LOG_PATH = os.path.join(BASE, "proxy.log")
 
 GATEWAY_IP = "192.168.137.1"
 LISTEN_PORT = 443
+HTTP_LISTEN_PORT = 80
 UPSTREAM_DNS = "223.5.5.5"
 CHUNK = 256 * 1024
 
@@ -481,6 +482,7 @@ class Handler(socketserver.BaseRequestHandler):
     ssl_ctx = None
 
     def handle(self):
+        peer = f"{self.client_address[0]}:{self.client_address[1]}"
         try:
             # 加大发送缓冲, 加速大文件下发 (150MB APK)
             try:
@@ -490,12 +492,16 @@ class Handler(socketserver.BaseRequestHandler):
                 pass
             tls = self.ssl_ctx.wrap_socket(self.request, server_side=True)
         except Exception as e:
-            log(f"TLS 握手失败: {e}", "ERROR")
+            log(f"TLS 握手失败 ({peer}): {e}", "ERROR")
             return
+        sni = getattr(tls, "_sni", None) or "-"
+        log(f"[tls] 已连接 {peer} SNI={sni} proto={tls.version()}")
         try:
-            self.serve_http(tls)
+            handled = self.serve_http(tls)
+            if not handled:
+                log(f"[tls] 客户端未发 HTTP 请求即断开 ({peer} SNI={sni})", "WARN")
         except Exception as e:
-            log(f"处理请求异常: {type(e).__name__}: {e}", "ERROR")
+            log(f"处理请求异常 ({peer} SNI={sni}): {type(e).__name__}: {e}", "ERROR")
         finally:
             try:
                 tls.close()
@@ -505,13 +511,15 @@ class Handler(socketserver.BaseRequestHandler):
     # ---------------------------------------------------------- HTTP 主循环
     def serve_http(self, tls):
         rfile = tls.makefile("rb")
+        handled = False
         while True:
             req_line = read_line(rfile)
             if not req_line:
-                return
+                return handled
             parts = req_line.split()
             if len(parts) < 2:
-                return
+                return handled
+            handled = True
             method, path = parts[0].decode(), parts[1].decode()
             headers = read_headers(rfile)
 
@@ -554,17 +562,17 @@ class Handler(socketserver.BaseRequestHandler):
             serve_rule = self.rules.match_serve(host, path)
             if serve_rule:
                 self.do_serve(tls, host, path, headers, serve_rule)
-                return
+                return True
 
             # 规则 2: patch -> 回源改写
             rule = self.rules.match_patch(host, path, method)
             if rule:
                 self.do_patch(tls, host, path, method, headers, body, rule)
-                return
+                return True
 
             # 其余: 原样转发
             self.do_passthrough(tls, host, path, method, headers, body)
-            return
+            return True
 
     # ------------------------------------------------------------ serve 规则
     def do_serve(self, tls, host, path, headers, rule=None):
@@ -736,6 +744,17 @@ class Handler(socketserver.BaseRequestHandler):
         if used != "原文":
             log(f"响应体以 {used} 方式解码 (声明 enc={enc_s!r})")
 
+        data = obj.get("data")
+        if isinstance(data, dict):
+            urls = [
+                f"{key}={val}"
+                for key, val in data.items()
+                if isinstance(val, str)
+                and (val.startswith("http://") or val.startswith("https://"))
+            ]
+            if urls:
+                log("[patch] 详情页 URL: " + "; ".join(urls))
+
         changed = []
         for field, newval in rule.get("set", {}).items():
             old, exists = get_path(obj, field)
@@ -791,15 +810,36 @@ class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
 
 
+class PlainHandler(Handler):
+    def handle(self):
+        try:
+            self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.request.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+        except OSError:
+            pass
+        try:
+            self.serve_http(self.request)
+        except Exception as e:
+            log(f"处理明文请求异常: {type(e).__name__}: {e}", "ERROR")
+        finally:
+            try:
+                self.request.close()
+            except OSError:
+                pass
+
+
 def local_dns_response(packet, gateway, managed_hosts):
-    """为规则中的域名构造 A 记录响应；其他查询交给上游。"""
+    """为规则中的域名构造 A 记录响应，并拦截其 AAAA 查询防止走 IPv6 绕过代理。"""
     question_end, host = dns_question_end(packet)
     qtype, qclass = struct.unpack(">HH", packet[question_end - 4:question_end])
-    if host not in managed_hosts or qtype != 1 or qclass != 1:
+    if host not in managed_hosts or qclass != 1:
         return None
     request_flags = struct.unpack(">H", packet[2:4])[0]
     flags = 0x8000 | (request_flags & 0x0100) | 0x0080
     query_id = struct.unpack(">H", packet[:2])[0]
+    if qtype != 1:
+        header = struct.pack(">HHHHHH", query_id, flags, 1, 0, 0, 0)
+        return header + packet[12:question_end]
     header = struct.pack(">HHHHHH", query_id, flags, 1, 1, 0, 0)
     answer = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4)
     return header + packet[12:question_end] + answer + socket.inet_aton(gateway)
@@ -817,6 +857,9 @@ def serve_dns(bind_host, port, gateway, managed_hosts):
             response = local_dns_response(packet, gateway, managed_hosts)
             if response is None:
                 response = forward_dns_query(packet)
+            else:
+                _, host = dns_question_end(packet)
+                log(f"[dns] 劫持 {host} -> {gateway}")
             sock.sendto(response, client)
         except (OSError, ValueError, UnicodeError) as error:
             log(f"DNS 查询失败: {error}", "WARN")
@@ -829,6 +872,10 @@ def main():
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     # 单张多 SAN 证书 + 单一 context, 不按 SNI 切换
     ctx.load_cert_chain(certfile=CHAIN_PATH, keyfile=KEY_PATH)
+    def record_sni(sock, server_name, context):
+        sock._sni = server_name
+        return None
+    ctx.sni_callback = record_sni
     try:
         ctx.set_alpn_protocols(["http/1.1"])
     except NotImplementedError:
@@ -837,6 +884,7 @@ def main():
 
     gateway = os.environ.get("PROXY_GATEWAY", GATEWAY_IP)
     port = int(os.environ.get("PROXY_PORT", LISTEN_PORT))
+    http_port = int(os.environ.get("PROXY_HTTP_PORT", HTTP_LISTEN_PORT))
     dns_port = int(os.environ.get("PROXY_DNS_PORT", "0"))
     if dns_port:
         dns_bind = os.environ.get("PROXY_DNS_BIND", gateway)
@@ -845,6 +893,14 @@ def main():
             args=(dns_bind, dns_port, gateway, rules.hosts),
             daemon=True,
         ).start()
+    http_srv = None
+    if http_port:
+        try:
+            http_srv = Server((gateway, http_port), PlainHandler)
+            threading.Thread(target=http_srv.serve_forever, daemon=True).start()
+            log(f"明文代理已启动: http://{gateway}:{http_port}")
+        except OSError as error:
+            log(f"明文代理启动失败 ({gateway}:{http_port}): {error}", "WARN")
     srv = Server((gateway, port), Handler)
     log(f"代理已启动: https://{gateway}:{port}  (单 SSLContext, 多 SAN)")
     log(f"serve 规则 {len(rules.serve)} 条 / patch 规则 {len(rules.patch)} 条")
@@ -855,6 +911,8 @@ def main():
     except KeyboardInterrupt:
         log("停止")
         srv.shutdown()
+        if http_srv is not None:
+            http_srv.shutdown()
 
 
 if __name__ == "__main__":
